@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -eo pipefail
+umask 077
+d=$PWD
+[[ -f "$d/manifest.txt" && -f "$d/code/run.job" && -f "$d/mode" ]]
+mode=$(cat "$d/mode")
+start=$SECONDS
+py=$(command -v python3 || true)
+finish(){
+    rc=$?
+    trap - EXIT
+    set +e
+    printf 'exit=%d\njob_elapsed_s=%d\n' "$rc" "$((SECONDS-start))" > "$d/outcome.txt"
+    sacct -j "$SLURM_JOB_ID" --format=JobID,Partition,NNodes,NTasks,Elapsed,MaxRSS,State,ExitCode -P >"$d/resources.log" 2>&1
+    "${py:-python3}" -IBS "$d/code/collect.py" "$d" || exit 3
+    exit "$rc"
+}
+trap finish EXIT
+( cd code && sha256sum -c ../manifest.txt >/dev/null )
+squeue -u "$USER" >queue.log 2>&1 || true
+sinfo >partitions.log 2>&1 || true
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK OMP_PLACES=cores OMP_PROC_BIND=spread OMP_DYNAMIC=FALSE
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+if [[ $mode = mosse ]];then
+    if [[ ${LIME_CUSTOM_ENV:-0} != 1 ]];then
+        if ! type module >/dev/null 2>&1; then
+            for init in /etc/profile.d/{z00_lmod,lmod,modules}.sh; do
+                if [[ -r $init ]];then source "$init";break;fi
+            done
+        fi
+        module purge
+        module load gnu12/12.2.0 openmpi4/4.1.5 phdf5/1.14.0 netcdf/4.9.0 fftw/3.3.10 openblas/0.3.21
+        module load python/3.11.14 || true
+    fi
+    py=$(command -v python3)
+    module list >modules.log 2>&1 || true
+    if [[ ${LIME_BBAR_LOGS:-1} == 1 ]];then bash code/bbar.sh "$(dirname "$LIME_SAVE")" >bbar.log 2>&1 || true;fi
+    bash code/build.sh "$d" >build.log 2>&1
+    "$py" -IBS code/stage.py "$LIME_PRED" --save "$LIME_SAVE" > stage.log 2>&1
+    b=$SECONDS
+    srun --exact --mpi=none --cpu-bind=cores -N1 -n1 -c "$SLURM_CPUS_PER_TASK" "$d/bridge" "$LIME_SAVE" checked.dat >bridge.log 2>&1
+    printf 'Q0_diagonal_and_Q_edges\t%d\n' "$((SECONDS-b))" >timing.tsv
+    "$py" -IBS code/stage.py --finish >>stage.log 2>&1
+else
+    module list >modules.log 2>&1 || true
+    bash code/external.sh "$mode" >external.log 2>&1
+fi
